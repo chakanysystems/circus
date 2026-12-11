@@ -6,6 +6,8 @@ use axum::{
 };
 use circus_common::{models::ForgeType, repo};
 use serde::Deserialize;
+use serde_json::Value;
+use url::Url;
 use uuid::Uuid;
 
 use super::{
@@ -66,6 +68,147 @@ struct GithubPrRef {
   sha:      Option<String>,
   #[serde(alias = "ref")]
   ref_name: Option<String>,
+}
+
+/// Handle the global GitHub App webhook. The HMAC is checked before JSON
+/// parsing.
+pub(super) async fn handle_app_webhook(
+  State(state): State<AppState>,
+  headers: HeaderMap,
+  body: Bytes,
+) -> Result<(StatusCode, Json<WebhookResponse>), ApiError> {
+  let Some(secret) = state
+    .config
+    .notifications
+    .github_app
+    .as_ref()
+    .and_then(|app| app.webhook_secret.as_deref())
+  else {
+    return Ok(webhook_not_configured("GitHub App"));
+  };
+
+  let signature = header_value(&headers, SIGNATURE_HEADER);
+  if !verify_signature(secret.as_bytes(), &body, signature) {
+    return Ok(invalid_signature_response());
+  }
+
+  let event_type = header_value(&headers, EVENT_HEADER);
+  if !matches!(event_type, "push" | "pull_request") {
+    return Ok((
+      StatusCode::OK,
+      Json(WebhookResponse {
+        accepted: true,
+        message:  format!("Ignored GitHub event: {event_type}"),
+      }),
+    ));
+  }
+
+  let payload: Value = serde_json::from_slice(&body).map_err(|error| {
+    ApiError(circus_common::CiError::Validation(format!(
+      "Invalid GitHub App webhook payload: {error}"
+    )))
+  })?;
+  let Some(full_name) = github_webhook_repository_name(event_type, &payload)
+  else {
+    return Ok((
+      StatusCode::BAD_REQUEST,
+      Json(WebhookResponse {
+        accepted: false,
+        message:  "GitHub webhook payload has no target repository".to_string(),
+      }),
+    ));
+  };
+
+  let Some(project_id) =
+    find_project_for_github_repo(&state, full_name).await?
+  else {
+    return Ok(ignored_unmatched_repository_response());
+  };
+
+  match event_type {
+    "push" => handle_push(state, project_id, &body).await,
+    "pull_request" => handle_pull_request(state, project_id, &body).await,
+    _ => unreachable!(),
+  }
+}
+
+fn ignored_unmatched_repository_response() -> (StatusCode, Json<WebhookResponse>)
+{
+  (
+    StatusCode::OK,
+    Json(WebhookResponse {
+      accepted: true,
+      message:  "Ignored GitHub App webhook because no unique Circus project \
+                 matches its repository"
+        .to_string(),
+    }),
+  )
+}
+
+fn github_webhook_repository_name<'a>(
+  event_type: &str,
+  payload: &'a Value,
+) -> Option<&'a str> {
+  let path = match event_type {
+    "pull_request" => "/pull_request/base/repo/full_name",
+    "push" => "/repository/full_name",
+    _ => return None,
+  };
+  payload.pointer(path).and_then(Value::as_str)
+}
+
+async fn find_project_for_github_repo(
+  state: &AppState,
+  full_name: &str,
+) -> Result<Option<Uuid>, ApiError> {
+  let Some(identity) = github_repo_identity(full_name) else {
+    return Ok(None);
+  };
+  let count = repo::projects::count(&state.pool).await?;
+  let mut matched = None;
+  for offset in (0..count).step_by(200) {
+    for project in repo::projects::list(&state.pool, 200, offset).await? {
+      if github_repo_identity(&project.repository_url).as_deref()
+        == Some(&identity)
+      {
+        if matched.is_some() {
+          return Ok(None);
+        }
+        matched = Some(project.id);
+      }
+    }
+  }
+  Ok(matched)
+}
+
+fn github_repo_identity(value: &str) -> Option<String> {
+  let (host, path) = if let Some(path) = value.strip_prefix("git@github.com:") {
+    ("github.com".to_owned(), path.to_owned())
+  } else {
+    let url = Url::parse(value).ok()?;
+    (
+      url.host_str()?.to_owned(),
+      url.path().trim_start_matches('/').to_owned(),
+    )
+  };
+  if !host.eq_ignore_ascii_case("github.com") {
+    return None;
+  }
+  let path = path
+    .trim_end_matches('/')
+    .strip_suffix(".git")
+    .unwrap_or(path.trim_end_matches('/'));
+  let mut parts = path.split('/');
+  let owner = parts.next()?;
+  let repository = parts.next()?;
+  if owner.is_empty() || repository.is_empty() || parts.next().is_some() {
+    return None;
+  }
+  Some(format!(
+    "{}/{}",
+    owner.to_ascii_lowercase(),
+    repository.to_ascii_lowercase()
+  ))
 }
 
 pub(super) async fn handle_webhook(
@@ -315,5 +458,56 @@ mod tests {
       serde_json::from_str(payload).unwrap();
     let pr = parsed.pull_request.unwrap();
     assert_eq!(pr.draft, Some(true));
+  }
+
+  #[test]
+  fn app_webhook_targets_pull_request_base_repository() {
+    let payload = serde_json::json!({
+      "pull_request": {
+        "base": { "repo": { "full_name": "base-owner/project" } },
+        "head": { "repo": { "full_name": "fork-owner/project" } }
+      }
+    });
+    assert_eq!(
+      github_webhook_repository_name("pull_request", &payload),
+      Some("base-owner/project")
+    );
+  }
+
+  #[test]
+  fn app_webhook_targets_push_repository() {
+    let payload = serde_json::json!({
+      "repository": { "full_name": "owner/project" }
+    });
+    assert_eq!(
+      github_webhook_repository_name("push", &payload),
+      Some("owner/project")
+    );
+  }
+
+  #[test]
+  fn unmatched_app_webhook_repository_is_ignored_with_success() {
+    let (status, Json(response)) = ignored_unmatched_repository_response();
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(response.accepted);
+    assert!(response.message.contains("Ignored GitHub App webhook"));
+  }
+
+  #[test]
+  fn github_repo_identity_matches_project_urls() {
+    assert_eq!(
+      github_repo_identity("https://github.com/Owner/Repo.git").as_deref(),
+      Some("owner/repo")
+    );
+    assert_eq!(
+      github_repo_identity("git@github.com:Owner/Repo.git").as_deref(),
+      Some("owner/repo")
+    );
+    assert_eq!(github_repo_identity("https://gitlab.com/owner/repo"), None);
+    assert_eq!(
+      github_repo_identity("https://github.com/owner/repo/issues"),
+      None
+    );
   }
 }

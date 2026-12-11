@@ -742,6 +742,7 @@ dependencies = [
  "hmac 0.13.0",
  "lettre",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.11.3",

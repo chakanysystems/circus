@@ -23,6 +23,7 @@ impl Config {
       .context("failed to serialize config defaults")?;
     deep_merge(&mut table, toml::from_str(contents)?);
     let config: Self = from_value(table)?;
+    config.validate_github_app_sources()?;
     config.validate()?;
     Ok(config)
   }
@@ -80,6 +81,13 @@ impl Config {
       self.notifications.github_token,
       self.notifications.github_token_file
     );
+    if let Some(ref mut github_app) = self.notifications.github_app {
+      resolve_optional!(github_app.private_key, github_app.private_key_file);
+      resolve_optional!(
+        github_app.webhook_secret,
+        github_app.webhook_secret_file
+      );
+    }
     resolve_optional!(
       self.notifications.gitea_token,
       self.notifications.gitea_token_file
@@ -167,11 +175,61 @@ impl Config {
 
     let mut config: Self =
       from_value(table).context("failed to deserialize config")?;
+    config.validate_github_app_sources()?;
 
     config.resolve_secret_files()?;
     config.validate()?;
 
     Ok(config)
+  }
+}
+
+#[cfg(test)]
+mod github_app_secret_tests {
+  use super::*;
+
+  #[test]
+  fn file_only_github_app_secrets_load_and_resolve() {
+    let dir = std::env::temp_dir()
+      .join(format!("circus-github-app-config-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&dir).unwrap();
+    let private_key_path = dir.join("private-key.pem");
+    let webhook_secret_path = dir.join("webhook-secret");
+    fs::write(&private_key_path, "private-key contents").unwrap();
+    fs::write(&webhook_secret_path, "webhook-secret contents").unwrap();
+
+    let private_key_path =
+      serde_json::to_string(private_key_path.to_str().unwrap()).unwrap();
+    let webhook_secret_path =
+      serde_json::to_string(webhook_secret_path.to_str().unwrap()).unwrap();
+    let contents = format!(
+      "[notifications.github_app]\napp_id = 123\nprivate_key_file = \
+       {private_key_path}\nwebhook_secret_file = {webhook_secret_path}\n"
+    );
+    let mut config = Config::from_toml_with_defaults(&contents).unwrap();
+    config.resolve_secret_files().unwrap();
+    config.validate().unwrap();
+    let app = config.notifications.github_app.as_ref().unwrap();
+    assert_eq!(app.private_key.as_deref(), Some("private-key contents"));
+    assert_eq!(
+      app.webhook_secret.as_deref(),
+      Some("webhook-secret contents")
+    );
+
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn inline_and_file_github_app_secret_sources_are_rejected() {
+    let contents = r#"
+      [notifications.github_app]
+      app_id = 123
+      private_key = "inline private key"
+      private_key_file = "/tmp/private-key.pem"
+      webhook_secret = "inline webhook secret"
+      webhook_secret_file = "/tmp/webhook-secret"
+    "#;
+    assert!(Config::from_toml_with_defaults(contents).is_err());
   }
 }
 

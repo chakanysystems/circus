@@ -5,6 +5,7 @@ use crate::{
   EmailConfig,
   GitHubOAuthConfig,
   GithubActionsPoolConfig,
+  GithubAppConfig,
   NotificationsConfig,
   OidcProviderConfig,
   S3CacheConfig,
@@ -74,12 +75,21 @@ redact_debug!(OidcProviderConfig {
   post_logout_redirect_uri: visible,
 });
 
+redact_debug!(GithubAppConfig {
+  app_id:              visible,
+  private_key:         optional_secret,
+  private_key_file:    visible,
+  webhook_secret:      optional_secret,
+  webhook_secret_file: visible,
+});
+
 redact_debug!(NotificationsConfig {
   public_url:          visible,
   webhook_url:         optional_secret,
   webhook_url_file:    visible,
   github_token:        optional_secret,
   github_token_file:   visible,
+  github_app:          visible,
   gitea_url:           visible,
   gitea_token:         optional_secret,
   gitea_token_file:    visible,
@@ -155,6 +165,8 @@ const SECRET_KEYS: &[&str] = &[
   "api_key",
   "client_secret",
   "gitea_token",
+  "private_key",
+  "webhook_secret",
   "github_token",
   "gitlab_token",
   "key",

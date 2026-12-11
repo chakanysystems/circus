@@ -72,6 +72,13 @@ pub struct GithubStatusChannel {
   pub token: String,
 }
 
+/// GitHub App Checks channel. The private key is encrypted in retry payloads.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct GithubAppChannel {
+  pub app_id:      u64,
+  pub private_key: String,
+}
+
 /// Gitea/Forgejo commit-status channel.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct GiteaStatusChannel {
@@ -126,6 +133,7 @@ impl Debug for BreweryCheckChannel {
 pub enum NotificationChannel {
   Webhook(WebhookChannel),
   GithubStatus(GithubStatusChannel),
+  GithubApp(GithubAppChannel),
   GiteaStatus(GiteaStatusChannel),
   GitlabStatus(GitlabStatusChannel),
   Slack(SlackChannel),
@@ -137,6 +145,15 @@ impl Debug for GithubStatusChannel {
   fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
     f.debug_struct("GithubStatusChannel")
       .field("token", &"[REDACTED]")
+      .finish()
+  }
+}
+
+impl Debug for GithubAppChannel {
+  fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+    f.debug_struct("GithubAppChannel")
+      .field("app_id", &self.app_id)
+      .field("private_key", &"[REDACTED]")
       .finish()
   }
 }
@@ -240,7 +257,9 @@ impl NotificationChannel {
   pub const fn notification_type(&self) -> NotificationType {
     match self {
       Self::Webhook(_) => NotificationType::Webhook,
-      Self::GithubStatus(_) => NotificationType::GithubStatus,
+      Self::GithubStatus(_) | Self::GithubApp(_) => {
+        NotificationType::GithubStatus
+      },
       Self::GiteaStatus(_) => NotificationType::GiteaStatus,
       Self::GitlabStatus(_) => NotificationType::GitlabStatus,
       Self::Slack(_) => NotificationType::Slack,
@@ -257,6 +276,7 @@ impl NotificationChannel {
     matches!(
       self,
       Self::GithubStatus(_)
+        | Self::GithubApp(_)
         | Self::GiteaStatus(_)
         | Self::GitlabStatus(_)
         | Self::BreweryCheck(_)
@@ -269,6 +289,7 @@ impl NotificationChannel {
     match self {
       Self::Webhook(c) => c.applies_to(event),
       Self::GithubStatus(c) => c.applies_to(event),
+      Self::GithubApp(_) => true,
       Self::GiteaStatus(c) => c.applies_to(event),
       Self::GitlabStatus(c) => c.applies_to(event),
       Self::Slack(c) => c.applies_to(event),
@@ -276,7 +297,6 @@ impl NotificationChannel {
       Self::BreweryCheck(c) => c.applies_to(event),
     }
   }
-
   /// Deliver this channel's notification for the event.
   ///
   /// # Errors
@@ -290,6 +310,7 @@ impl NotificationChannel {
     match self {
       Self::Webhook(c) => c.deliver(event, origin).await,
       Self::GithubStatus(c) => c.deliver(event, origin).await,
+      Self::GithubApp(c) => c.deliver(event, origin).await,
       Self::GiteaStatus(c) => c.deliver(event, origin).await,
       Self::GitlabStatus(c) => c.deliver(event, origin).await,
       Self::Slack(c) => c.deliver(event, origin).await,
@@ -321,12 +342,21 @@ impl NotificationChannel {
         )?))
       },
       NotificationType::GithubStatus => {
-        Ok(Self::GithubStatus(from_stored_channel(
-          notification_type,
-          config,
-          key,
-          origin,
-        )?))
+        if config.get("app_id").is_some() {
+          Ok(Self::GithubApp(from_stored_channel(
+            notification_type,
+            config,
+            key,
+            origin,
+          )?))
+        } else {
+          Ok(Self::GithubStatus(from_stored_channel(
+            notification_type,
+            config,
+            key,
+            origin,
+          )?))
+        }
       },
       NotificationType::GiteaStatus | NotificationType::ForgejoStatus => {
         Ok(Self::GiteaStatus(from_stored_channel(
@@ -384,6 +414,7 @@ impl NotificationChannel {
     let value = match self {
       Self::Webhook(c) => to_stored_value(c, key)?,
       Self::GithubStatus(c) => to_stored_value(c, key)?,
+      Self::GithubApp(c) => to_stored_value(c, key)?,
       Self::GiteaStatus(c) => to_stored_value(c, key)?,
       Self::GitlabStatus(c) => to_stored_value(c, key)?,
       Self::Slack(c) => to_stored_value(c, key)?,
@@ -454,6 +485,18 @@ impl StoredChannel for GithubStatusChannel {
 
   fn decrypt_secrets(&mut self, key: Option<&str>) -> CiResult<()> {
     self.token = decrypt_secret(&self.token, key)?;
+    Ok(())
+  }
+}
+
+impl StoredChannel for GithubAppChannel {
+  fn encrypt_secrets(&mut self, key: Option<&str>) -> CiResult<()> {
+    self.private_key = encrypt_secret(&self.private_key, key)?;
+    Ok(())
+  }
+
+  fn decrypt_secrets(&mut self, key: Option<&str>) -> CiResult<()> {
+    self.private_key = decrypt_secret(&self.private_key, key)?;
     Ok(())
   }
 }

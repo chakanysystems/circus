@@ -2276,6 +2276,25 @@
         }
       }
     },
+    "/webhooks/github": {
+      "post": {
+        "summary": "GitHub App webhook receiver",
+        "responses": {
+          "200": {
+            "description": "Webhook accepted or ignored"
+          },
+          "400": {
+            "description": "Invalid webhook payload"
+          },
+          "401": {
+            "description": "Invalid signature"
+          },
+          "404": {
+            "description": "GitHub App webhook is not configured"
+          }
+        }
+      }
+    },
     "/webhooks/{project_id}/brewery": {
       "post": {
         "summary": "Brewery webhook receiver",

@@ -38,6 +38,7 @@ struct WebhookResponse {
 
 pub fn router() -> Router<AppState> {
   Router::new()
+    .route("/api/v1/webhooks/github", post(github::handle_app_webhook))
     .route(
       "/api/v1/webhooks/{project_id}/github",
       post(github::handle_webhook),
@@ -365,4 +366,30 @@ fn triggered_push_response(
       ),
     }),
   )
+}
+
+#[cfg(test)]
+mod github_app_signature_tests {
+  #![expect(clippy::unwrap_used, reason = "Fixed test key is valid")]
+
+  use hmac::{Hmac, KeyInit, Mac};
+  use sha2::Sha256;
+
+  use super::verify_signature;
+
+  #[test]
+  fn verifies_raw_body_sha256_signature_and_rejects_mismatches() {
+    let secret = b"test-webhook-secret";
+    let body = br#"{"ref":"refs/heads/main"}"#;
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret).unwrap();
+    mac.update(body);
+    let signature = format!(
+      "sha256={}",
+      data_encoding::HEXLOWER.encode(&mac.finalize().into_bytes())
+    );
+
+    assert!(verify_signature(secret, body, &signature));
+    assert!(!verify_signature(secret, b"modified body", &signature));
+    assert!(!verify_signature(secret, body, "sha256=deadbeef"));
+  }
 }

@@ -163,6 +163,61 @@ impl Config {
     Ok(())
   }
 
+  pub(crate) fn validate_github_app_sources(&self) -> misstep::Result<()> {
+    let Some(app) = self.notifications.github_app.as_ref() else {
+      return Ok(());
+    };
+    if app.private_key.is_some() == app.private_key_file.is_some()
+      || app.webhook_secret.is_some() == app.webhook_secret_file.is_some()
+    {
+      bail!(
+        "notifications.github_app requires exactly one source for the private \
+         key and webhook secret"
+      );
+    }
+    Ok(())
+  }
+
+  fn validate_github_app(&self) -> misstep::Result<()> {
+    let Some(app) = self.notifications.github_app.as_ref() else {
+      return Ok(());
+    };
+    if app.app_id == 0 {
+      bail!("notifications.github_app.app_id must be greater than 0");
+    }
+    if app
+      .private_key
+      .as_deref()
+      .is_some_and(|key| key.trim().is_empty())
+      || app
+        .private_key_file
+        .as_ref()
+        .is_some_and(|path| path.as_os_str().is_empty())
+      || (app.private_key.is_none() && app.private_key_file.is_none())
+    {
+      bail!(
+        "notifications.github_app requires a nonempty private key or \
+         private_key_file"
+      );
+    }
+    if app
+      .webhook_secret
+      .as_deref()
+      .is_some_and(|secret| secret.trim().is_empty())
+      || app
+        .webhook_secret_file
+        .as_ref()
+        .is_some_and(|path| path.as_os_str().is_empty())
+      || (app.webhook_secret.is_none() && app.webhook_secret_file.is_none())
+    {
+      bail!(
+        "notifications.github_app requires a nonempty webhook secret or \
+         webhook_secret_file"
+      );
+    }
+    Ok(())
+  }
+
   /// Validate all configuration sections.
   ///
   /// # Errors
@@ -184,6 +239,7 @@ impl Config {
     if self.database.max_connections == 0 {
       bail!("Max database connections must be greater than 0");
     }
+    self.validate_github_app()?;
 
     // Validate server settings
     if self.server.port == 0 {

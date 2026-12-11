@@ -365,6 +365,17 @@ fn default_groups_claim() -> String {
   "groups".into()
 }
 
+/// Credentials shared by the GitHub App webhook and Checks API integrations.
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct GithubAppConfig {
+  pub app_id:              u64,
+  pub private_key:         Option<String>,
+  pub private_key_file:    Option<PathBuf>,
+  pub webhook_secret:      Option<String>,
+  pub webhook_secret_file: Option<PathBuf>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 // Manual Default impl below so the default tree fed into `config-rs` matches
@@ -374,6 +385,9 @@ pub struct NotificationsConfig {
   /// Public Circus URL used to link commit statuses to their build pages.
   pub public_url:          Option<Url>,
   pub webhook_url:         Option<String>,
+  /// GitHub App credentials. Both values are optional until the App is
+  /// enabled.
+  pub github_app:          Option<GithubAppConfig>,
   /// Path to a file containing the generic webhook URL.
   pub webhook_url_file:    Option<PathBuf>,
   pub github_token:        Option<String>,
@@ -410,6 +424,7 @@ impl Default for NotificationsConfig {
     Self {
       public_url:          None,
       webhook_url:         None,
+      github_app:          None,
       webhook_url_file:    None,
       github_token:        None,
       github_token_file:   None,

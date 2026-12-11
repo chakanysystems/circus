@@ -15,7 +15,7 @@ use std::{
   time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-pub use channel::{NotificationChannel, Origin};
+pub use channel::{GithubAppChannel, NotificationChannel, Origin};
 use circus_common::{
   PgPool,
   models::{Build, BuildStatus, NotificationType, Project},
@@ -194,6 +194,7 @@ fn global_fallback_channels(
 ) -> Vec<NotificationChannel> {
   use channel::{
     GiteaStatusChannel,
+    GithubAppChannel,
     GithubStatusChannel,
     GitlabStatusChannel,
     SlackChannel,
@@ -207,12 +208,19 @@ fn global_fallback_channels(
       ..Default::default()
     }));
   }
-  if let Some(token) = &config.github_token
-    && event.project_url.contains("github.com")
-  {
-    out.push(NotificationChannel::GithubStatus(GithubStatusChannel {
-      token: token.clone(),
-    }));
+  if event.project_url.contains("github.com") {
+    if let Some(app) = &config.github_app {
+      if let Some(private_key) = &app.private_key {
+        out.push(NotificationChannel::GithubApp(GithubAppChannel {
+          app_id:      app.app_id,
+          private_key: private_key.clone(),
+        }));
+      }
+    } else if let Some(token) = &config.github_token {
+      out.push(NotificationChannel::GithubStatus(GithubStatusChannel {
+        token: token.clone(),
+      }));
+    }
   }
   if let (Some(base_url), Some(token)) =
     (&config.gitea_url, &config.gitea_token)
@@ -726,5 +734,49 @@ mod tests {
       "https://gitlab.com",
     );
     assert_eq!(result, Some("group/subgroup/repo".to_string()));
+  }
+
+  #[test]
+  fn global_fallback_prefers_github_app_over_legacy_token() {
+    let event = BuildEvent {
+      build_id:     uuid::Uuid::nil(),
+      build_url:    None,
+      status:       BuildStatus::Pending,
+      job_name:     "job".to_string(),
+      drv_path:     String::new(),
+      build_output: None,
+      project_name: "project".to_string(),
+      project_url:  "https://github.com/owner/repo".to_string(),
+      commit_hash:  "abc123".to_string(),
+      attempt:      0,
+    };
+    let mut config = NotificationsConfig::default();
+    config.github_app = Some(circus_config::GithubAppConfig {
+      app_id: 7,
+      private_key: Some("app-key".to_string()),
+      ..Default::default()
+    });
+
+    let channels = global_fallback_channels(&config, &event);
+    assert_eq!(channels.len(), 1);
+    assert_eq!(
+      channels[0].notification_type(),
+      NotificationType::GithubStatus
+    );
+    assert!(matches!(
+      &channels[0],
+      NotificationChannel::GithubApp(channel)
+        if channel.app_id == 7 && channel.private_key == "app-key"
+    ));
+
+    config.github_token = Some("legacy-token".to_string());
+    let channels = global_fallback_channels(&config, &event);
+    assert_eq!(channels.len(), 1);
+    assert!(matches!(&channels[0], NotificationChannel::GithubApp(_)));
+
+    config.github_app = None;
+    let channels = global_fallback_channels(&config, &event);
+    assert_eq!(channels.len(), 1);
+    assert!(matches!(&channels[0], NotificationChannel::GithubStatus(_)));
   }
 }
