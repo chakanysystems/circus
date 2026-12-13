@@ -61,3 +61,12 @@ enabled = true
 # [[cache.upstreams]]
 # url = "https://cache.nixos.org/"
 # public_key = "cache.nixos.org-1:..."
+
+# Optional GitHub App webhook and commit-status notifications.
+# Install the App on only the repositories Circus should access. Grant
+# Commit statuses: write permission and subscribe to push and pull_request.
+# Set the App webhook URL to https://circus.example/api/v1/webhooks/github.
+# [notifications.github_app]
+# app_id = 123456
+# private_key_file = "/run/secrets/circus-github-app.pem"
+# webhook_secret_file = "/run/secrets/circus-github-webhook-secret"

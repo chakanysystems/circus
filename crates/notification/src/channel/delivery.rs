@@ -17,11 +17,11 @@ use lettre::{
   },
 };
 use reqwest::StatusCode;
-use serde::Serialize;
 use ring::{
   rand::SystemRandom,
   signature::{RSA_PKCS1_SHA256, RsaKeyPair},
 };
+use serde::Serialize;
 use tracing::{info, warn};
 
 use super::{
@@ -210,105 +210,47 @@ impl Notifier for GithubAppChannel {
     let installation_id = installation["id"]
       .as_u64()
       .ok_or("GitHub installation response has no ID")?;
-    let token_response: serde_json::Value = http.post(format!("https://api.github.com/app/installations/{installation_id}/access_tokens"))
-      .bearer_auth(&jwt).header("Accept", "application/vnd.github+json")
+    let token_response: serde_json::Value = http
+      .post(format!(
+        "https://api.github.com/app/installations/{installation_id}/access_tokens"
+      ))
+      .bearer_auth(&jwt)
+      .header("Accept", "application/vnd.github+json")
       .header("X-GitHub-Api-Version", circus_http::GITHUB_API_VERSION)
-      .json(&serde_json::json!({})).send_checked().await
-      .map_err(|e| format!("GitHub installation token request failed: {}", ErrorChain(&e)))?
-      .json().await.map_err(|e| format!("Invalid GitHub token response: {e}"))?;
+      .json(&serde_json::json!({}))
+      .send_checked()
+      .await
+      .map_err(|e| {
+        format!("GitHub installation token request failed: {}", ErrorChain(&e))
+      })?
+      .json()
+      .await
+      .map_err(|e| format!("Invalid GitHub token response: {e}"))?;
     let token = token_response["token"]
       .as_str()
       .ok_or("GitHub token response has no token")?;
-    let name = format!("circus/{}", event.job_name);
-    let checks: serde_json::Value = http
-      .get(format!(
-        "{base}/commits/{}/check-runs?check_name={}&per_page=100",
-        urlencoding::encode(&event.commit_hash),
-        urlencoding::encode(&name)
+
+    let (state, description) = event.github_state();
+    let body = GithubGiteaCommitStatusPayload::new(event, state, description);
+    let response = http
+      .post(format!(
+        "{base}/statuses/{}",
+        urlencoding::encode(&event.commit_hash)
       ))
-      .bearer_auth(token)
-      .header("Accept", "application/vnd.github+json")
-      .header("X-GitHub-Api-Version", circus_http::GITHUB_API_VERSION)
-      .send_checked()
-      .await
-      .map_err(|e| format!("GitHub check lookup failed: {}", ErrorChain(&e)))?
-      .json()
-      .await
-      .map_err(|e| format!("Invalid GitHub checks response: {e}"))?;
-    let existing = checks["check_runs"]
-      .as_array()
-      .and_then(|runs| {
-        runs.iter().find(|r| {
-          r["external_id"].as_str() == Some(&event.build_id.to_string())
-        })
-      })
-      .and_then(|r| r["id"].as_u64());
-    let (status, conclusion) = check_status(event.status);
-    let external_id = event.build_id.to_string();
-    let body = check_run_body(
-      &name,
-      existing.is_none().then_some(event.commit_hash.as_str()),
-      &external_id,
-      status,
-      conclusion,
-      &event.job_name,
-      event.github_state().1,
-    );
-    let url = existing.map_or_else(
-      || format!("{base}/check-runs"),
-      |id| format!("{base}/check-runs/{id}"),
-    );
-    let request = if existing.is_some() {
-      http.patch(url)
-    } else {
-      http.post(url)
-    };
-    request
       .bearer_auth(token)
       .header("Accept", "application/vnd.github+json")
       .header("X-GitHub-Api-Version", circus_http::GITHUB_API_VERSION)
       .json(&body)
       .send_checked()
       .await
-      .map_err(|e| format!("GitHub check update failed: {}", ErrorChain(&e)))?;
-    info!(build_id = %event.build_id, "Published GitHub check run");
+      .map_err(|e| {
+        format!("GitHub App commit status failed: {}", ErrorChain(&e))
+      })?;
+    let rate_limit =
+      super::super::extract_rate_limit_from_headers(response.headers());
+    info!(build_id = %event.build_id, "Set GitHub App commit status: {state}");
+    super::super::apply_github_rate_limit(rate_limit).await;
     Ok(())
-  }
-}
-
-fn check_run_body(
-  name: &str,
-  head_sha: Option<&str>,
-  external_id: &str,
-  status: &str,
-  conclusion: Option<&str>,
-  title: &str,
-  summary: &str,
-) -> serde_json::Value {
-  let mut body = serde_json::json!({
-    "name": name,
-    "external_id": external_id,
-    "status": status,
-    "conclusion": conclusion,
-    "output": { "title": title, "summary": summary }
-  });
-  if let Some(head_sha) = head_sha {
-    body["head_sha"] = serde_json::json!(head_sha);
-  }
-  body
-}
-
-fn check_status(status: BuildStatus) -> (&'static str, Option<&'static str>) {
-  use BuildStatus::*;
-  match status {
-    Pending => ("queued", None),
-    Running => ("in_progress", None),
-    Succeeded => ("completed", Some("success")),
-    UnsupportedSystem => ("completed", Some("skipped")),
-    Cancelled | Aborted => ("completed", Some("cancelled")),
-    Failed | CachedFailure | DependencyFailed | FailedWithOutput | Timeout
-    | LogLimitExceeded | NarSizeLimitExceeded | NonDeterministic
-    | OomKilled => ("completed", Some("failure")),
   }
 }
 
@@ -349,59 +291,6 @@ fn app_jwt(app_id: u64, pem: &str) -> Result<String, String> {
   Ok(format!("{message}.{}", BASE64URL_NOPAD.encode(&signature)))
 }
 
-#[cfg(test)]
-mod github_app_tests {
-  use circus_common::models::BuildStatus;
-
-  use super::{check_run_body, check_status};
-
-  #[test]
-  fn maps_build_status_to_check_status_and_conclusion() {
-    assert_eq!(check_status(BuildStatus::Pending), ("queued", None));
-    assert_eq!(check_status(BuildStatus::Running), ("in_progress", None));
-    assert_eq!(
-      check_status(BuildStatus::Succeeded),
-      ("completed", Some("success"))
-    );
-    assert_eq!(
-      check_status(BuildStatus::UnsupportedSystem),
-      ("completed", Some("skipped"))
-    );
-    assert_eq!(
-      check_status(BuildStatus::Failed),
-      ("completed", Some("failure"))
-    );
-    assert_eq!(
-      check_status(BuildStatus::Cancelled),
-      ("completed", Some("cancelled"))
-    );
-  }
-
-  #[test]
-  fn check_run_body_includes_head_sha_only_when_creating() {
-    let create_body = check_run_body(
-      "circus/job",
-      Some("abc123"),
-      "build-id",
-      "queued",
-      None,
-      "job",
-      "Build queued",
-    );
-    assert_eq!(create_body["head_sha"], "abc123");
-
-    let update_body = check_run_body(
-      "circus/job",
-      None,
-      "build-id",
-      "in_progress",
-      None,
-      "job",
-      "Build in progress",
-    );
-    assert!(update_body.get("head_sha").is_none());
-  }
-}
 impl Notifier for GiteaStatusChannel {
   fn applies_to(&self, _event: &BuildEvent) -> bool {
     true
@@ -778,6 +667,15 @@ mod tests {
     (github_gitea, gitlab)
   }
 
+  #[test]
+  fn builds_commit_status_with_circus_context_and_build_state() {
+    let event = event(None);
+    let body =
+      GithubGiteaCommitStatusPayload::new(&event, "pending", "Build queued");
+    assert_eq!(body.context, "circus/job");
+    assert_eq!(body.state, "pending");
+    assert_eq!(body.description, "Build queued");
+  }
   #[test]
   fn forge_status_payloads_include_and_omit_build_target_url() {
     let configured = event(Some("https://circus.example.org/build/123"));

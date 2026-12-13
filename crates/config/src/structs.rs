@@ -365,7 +365,7 @@ fn default_groups_claim() -> String {
   "groups".into()
 }
 
-/// Credentials shared by the GitHub App webhook and Checks API integrations.
+/// Credentials shared by the GitHub App webhook and commit-status integrations.
 #[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct GithubAppConfig {

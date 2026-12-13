@@ -166,6 +166,31 @@ See `circus.example.toml` in the repository root for a compact example. The Rust
 config types in `crates/config/src/structs.rs` remain the schema source of
 truth.
 
+### GitHub App webhooks and commit statuses
+
+Create a GitHub App with the `Commit statuses: write` repository permission.
+Subscribe to `push` and `pull_request` events, then install the App in the
+organization. Select only the repositories Circus should access. The App does not
+need repository contents permission to publish commit statuses.
+
+Set the App webhook URL to
+`https://circus.example/api/v1/webhooks/github`. Configure Circus with the App ID,
+private key, and webhook secret:
+
+```toml
+[notifications.github_app]
+app_id = 123456
+private_key_file = "/run/secrets/circus-github-app.pem"
+webhook_secret_file = "/run/secrets/circus-github-webhook-secret"
+```
+
+Use either an inline value or a `*_file` value for each secret, not both. Circus
+verifies webhook signatures, matches repositories to projects, and triggers
+evaluations for push and pull-request events. Build notifications use short-lived
+installation tokens and publish statuses with contexts such as
+`circus/package-name`. Each token uses the repositories selected for the App
+installation.
+
 ### Configuration Reference
 
 A maintained list of operator-facing configuration options. Secret-bearing

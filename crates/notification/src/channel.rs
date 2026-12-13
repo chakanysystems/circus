@@ -72,7 +72,8 @@ pub struct GithubStatusChannel {
   pub token: String,
 }
 
-/// GitHub App Checks channel. The private key is encrypted in retry payloads.
+/// GitHub App commit-status channel. The private key is encrypted in retry
+/// payloads.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct GithubAppChannel {
   pub app_id:      u64,
