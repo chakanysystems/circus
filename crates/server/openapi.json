@@ -2291,6 +2291,9 @@
           },
           "404": {
             "description": "GitHub App webhook is not configured"
+          },
+          "429": {
+            "description": "Webhook rate limit exceeded"
           }
         }
       }

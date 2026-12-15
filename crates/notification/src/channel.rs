@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use crate::BuildEvent;
 
 mod delivery;
+mod github_app;
 
 /// HTTP header carrying the HMAC-SHA256 signature of a webhook body.
 const SIGNATURE_HEADER: &str = "X-Circus-Signature";

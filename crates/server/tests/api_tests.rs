@@ -147,9 +147,16 @@ fn unique_nix_hash() -> String {
 }
 
 async fn create_test_project(pool: &circus_common::PgPool) -> uuid::Uuid {
+  create_project_with_url(pool, "https://github.com/test/repo").await
+}
+
+async fn create_project_with_url(
+  pool: &circus_common::PgPool,
+  url: &str,
+) -> uuid::Uuid {
   circus_common::repo::projects::create(pool, circus_common::CreateProject {
     name:            format!("security-test-{}", uuid::Uuid::new_v4()),
-    repository_url:  "https://github.com/test/repo".to_string(),
+    repository_url:  url.to_owned(),
     cache_enabled:   true,
     cache_url:       None,
     cache_upstreams: BinaryCacheUpstreams::default(),
@@ -1895,6 +1902,122 @@ async fn test_probe_requires_auth_and_rejects_bad_scheme() {
     .await
     .unwrap();
   assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+fn github_app_request(
+  event: &str,
+  payload: &serde_json::Value,
+  secret: &str,
+) -> Request<Body> {
+  use hmac::{Hmac, KeyInit, Mac};
+
+  let body = serde_json::to_vec(payload).unwrap();
+  let mut mac =
+    Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+  mac.update(&body);
+  let signature = HEXLOWER.encode(&mac.finalize().into_bytes());
+  Request::post("/api/v1/webhooks/github")
+    .header("content-type", "application/json")
+    .header("x-github-event", event)
+    .header("x-hub-signature-256", format!("sha256={signature}"))
+    .body(Body::from(body))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn github_app_webhooks_enqueue_push_and_fork_pr_for_the_base_project() {
+  use circus_common::{CreateJobset, JobsetTriggerMode, repo};
+  use serde_json::json;
+
+  let Some(pool) = get_pool().await else {
+    return;
+  };
+  let repo = format!("Owner/{}", uuid::Uuid::new_v4());
+  let url = format!("https://github.com/{}.git", repo.to_ascii_lowercase());
+  let project_id = create_project_with_url(&pool, &url).await;
+  let jobset = repo::jobsets::create(&pool, CreateJobset {
+    project_id,
+    name: "default".into(),
+    nix_expression: "packages".into(),
+    enabled: Some(true),
+    flake_mode: Some(true),
+    check_interval: None,
+    trigger_mode: Some(JobsetTriggerMode::SourceChange),
+    branch: Some("main".into()),
+    branch_pattern: None,
+    tag_pattern: None,
+    scheduling_shares: None,
+    state: None,
+    keep_nr: None,
+    systems: None,
+    only_build_latest: None,
+    path_filters: None,
+    build_timeout: None,
+  })
+  .await
+  .unwrap();
+  let secret = uuid::Uuid::new_v4().to_string();
+  let mut config = circus_config::Config::default();
+  config.notifications.github_app = Some(circus_config::GithubAppConfig {
+    webhook_secret: Some(secret.clone()),
+    ..Default::default()
+  });
+  let app = build_app_with_config(pool.clone(), &config);
+  let push_sha = "a".repeat(40);
+  let pr_sha = "b".repeat(40);
+  let push = json!({
+    "repository": {"full_name": repo}, "ref": "refs/heads/main", "after": push_sha
+  });
+  let pr = json!({
+    "action": "opened", "number": 42,
+    "pull_request": {
+      "base": {"ref": "main", "repo": {"full_name": repo}},
+      "head": {"ref": "feature", "sha": pr_sha, "repo": {"full_name": "fork/repo"}}
+    }
+  });
+  let invalid = github_app_request("push", &push, "wrong");
+  assert_eq!(
+    app.clone().oneshot(invalid).await.unwrap().status(),
+    StatusCode::UNAUTHORIZED
+  );
+  for (event, payload) in [("push", &push), ("pull_request", &pr)] {
+    let request = github_app_request(event, payload, &secret);
+    assert_eq!(
+      app.clone().oneshot(request).await.unwrap().status(),
+      StatusCode::OK
+    );
+  }
+  let evaluations = repo::evaluations::list_for_jobset(&pool, jobset.id)
+    .await
+    .unwrap();
+  assert_eq!(evaluations.len(), 2);
+  assert!(
+    evaluations
+      .iter()
+      .any(|e| e.commit_hash == push_sha && e.pr_number.is_none())
+  );
+  assert!(
+    evaluations
+      .iter()
+      .any(|e| e.commit_hash == pr_sha && e.pr_number == Some(42))
+  );
+
+  // App deliveries and project-specific deliveries share a project quota.
+  for _ in 0..8 {
+    let request =
+      Request::post(format!("/api/v1/webhooks/{project_id}/github"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+      app.clone().oneshot(request).await.unwrap().status(),
+      StatusCode::NOT_FOUND
+    );
+  }
+  let request = github_app_request("push", &push, &secret);
+  assert_eq!(
+    app.oneshot(request).await.unwrap().status(),
+    StatusCode::TOO_MANY_REQUESTS
+  );
 }
 
 #[tokio::test]

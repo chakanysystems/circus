@@ -37,6 +37,7 @@ use super::{
   SIGNATURE_HEADER,
   SlackChannel,
   WebhookChannel,
+  github_app::{self, InstallationToken},
   sign_body,
 };
 use crate::{
@@ -192,43 +193,13 @@ impl Notifier for GithubAppChannel {
         format!("Cannot parse GitHub repo from {}", event.project_url)
       })?;
     let http = crate::http_client(origin);
-    let jwt = app_jwt(self.app_id, &self.private_key)?;
     let base = format!("https://api.github.com/repos/{owner}/{repo}");
-    let installation: serde_json::Value = http
-      .get(format!("{base}/installation"))
-      .bearer_auth(&jwt)
-      .header("Accept", "application/vnd.github+json")
-      .header("X-GitHub-Api-Version", circus_http::GITHUB_API_VERSION)
-      .send_checked()
+    let installation = github_app::installation(self, &base);
+    let token = installation
+      .lock()
       .await
-      .map_err(|e| {
-        format!("GitHub App installation lookup failed: {}", ErrorChain(&e))
-      })?
-      .json()
-      .await
-      .map_err(|e| format!("Invalid GitHub installation response: {e}"))?;
-    let installation_id = installation["id"]
-      .as_u64()
-      .ok_or("GitHub installation response has no ID")?;
-    let token_response: serde_json::Value = http
-      .post(format!(
-        "https://api.github.com/app/installations/{installation_id}/access_tokens"
-      ))
-      .bearer_auth(&jwt)
-      .header("Accept", "application/vnd.github+json")
-      .header("X-GitHub-Api-Version", circus_http::GITHUB_API_VERSION)
-      .json(&serde_json::json!({}))
-      .send_checked()
-      .await
-      .map_err(|e| {
-        format!("GitHub installation token request failed: {}", ErrorChain(&e))
-      })?
-      .json()
-      .await
-      .map_err(|e| format!("Invalid GitHub token response: {e}"))?;
-    let token = token_response["token"]
-      .as_str()
-      .ok_or("GitHub token response has no token")?;
+      .token(async |id| self.refresh_token(http, &base, id).await)
+      .await?;
 
     let (state, description) = event.github_state();
     let body = GithubGiteaCommitStatusPayload::new(event, state, description);
@@ -237,20 +208,80 @@ impl Notifier for GithubAppChannel {
         "{base}/statuses/{}",
         urlencoding::encode(&event.commit_hash)
       ))
-      .bearer_auth(token)
+      .bearer_auth(&token)
       .header("Accept", "application/vnd.github+json")
       .header("X-GitHub-Api-Version", circus_http::GITHUB_API_VERSION)
       .json(&body)
       .send_checked()
-      .await
-      .map_err(|e| {
-        format!("GitHub App commit status failed: {}", ErrorChain(&e))
-      })?;
+      .await;
+    if let Err(error) = &response
+      && matches!(
+        error.status(),
+        Some(StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND)
+      )
+    {
+      installation.lock().await.invalidate(&token);
+    }
+    let response = response.map_err(|e| {
+      format!("GitHub App commit status failed: {}", ErrorChain(&e))
+    })?;
     let rate_limit =
       super::super::extract_rate_limit_from_headers(response.headers());
     info!(build_id = %event.build_id, "Set GitHub App commit status: {state}");
     super::super::apply_github_rate_limit(rate_limit).await;
     Ok(())
+  }
+}
+
+impl GithubAppChannel {
+  async fn refresh_token(
+    &self,
+    http: &reqwest::Client,
+    base: &str,
+    cached_id: Option<u64>,
+  ) -> Result<(u64, InstallationToken), String> {
+    #[derive(serde::Deserialize)]
+    struct RepositoryInstallation {
+      id: u64,
+    }
+
+    let jwt = app_jwt(self.app_id, &self.private_key)?;
+    let authenticate = |request: reqwest::RequestBuilder| {
+      request
+        .bearer_auth(&jwt)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", circus_http::GITHUB_API_VERSION)
+    };
+    let id = if let Some(id) = cached_id {
+      id
+    } else {
+      authenticate(http.get(format!("{base}/installation")))
+        .send_checked()
+        .await
+        .map_err(|e| {
+          format!("GitHub App installation lookup failed: {}", ErrorChain(&e))
+        })?
+        .json::<RepositoryInstallation>()
+        .await
+        .map_err(|e| format!("Invalid GitHub installation response: {e}"))?
+        .id
+    };
+    let url =
+      format!("https://api.github.com/app/installations/{id}/access_tokens");
+    let token = authenticate(http.post(url))
+      .json(&serde_json::json!({}))
+      .send_checked()
+      .await
+      .map_err(|e| {
+        format!(
+          "GitHub installation token request failed: {}",
+          ErrorChain(&e)
+        )
+      })?
+      .json()
+      .await
+      .map_err(|e| format!("Invalid GitHub token response: {e}"))?;
+    Ok((id, token))
   }
 }
 

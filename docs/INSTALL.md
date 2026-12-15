@@ -168,10 +168,14 @@ truth.
 
 ### GitHub App webhooks and commit statuses
 
-Create a GitHub App with the `Commit statuses: write` repository permission.
-Subscribe to `push` and `pull_request` events, then install the App in the
-organization. Select only the repositories Circus should access. The App does not
-need repository contents permission to publish commit statuses.
+Create a GitHub App with these repository permissions:
+
+- **Commit statuses: write** to publish build results.
+- **Contents: read** to subscribe to `push` events.
+- **Pull requests: read** to subscribe to `pull_request` events.
+
+Subscribe to both events, then install the App in the organization. Select only
+the repositories Circus should access.
 
 Set the App webhook URL to
 `https://circus.example/api/v1/webhooks/github`. Configure Circus with the App ID,
@@ -185,11 +189,17 @@ webhook_secret_file = "/run/secrets/circus-github-webhook-secret"
 ```
 
 Use either an inline value or a `*_file` value for each secret, not both. Circus
-verifies webhook signatures, matches repositories to projects, and triggers
-evaluations for push and pull-request events. Build notifications use short-lived
-installation tokens and publish statuses with contexts such as
-`circus/package-name`. Each token uses the repositories selected for the App
-installation.
+verifies each signature and matches the push repository or pull request base
+repository to a single project. If zero or multiple projects match, Circus
+acknowledges the delivery without scheduling an evaluation.
+
+Each server accepts up to 10 signed repository lookups per second, with a burst
+of 100. App and project webhooks share a limit of 10 deliveries per minute per
+project. Excess requests receive HTTP 429.
+
+Build notifications publish commit statuses with contexts such as
+`circus/package-name`. Each process reuses the repository's installation token
+until one minute before expiry.
 
 ### Configuration Reference
 

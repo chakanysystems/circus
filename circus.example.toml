@@ -63,8 +63,9 @@ enabled = true
 # public_key = "cache.nixos.org-1:..."
 
 # Optional GitHub App webhook and commit-status notifications.
-# Install the App on only the repositories Circus should access. Grant
-# Commit statuses: write permission and subscribe to push and pull_request.
+# Grant Commit statuses: write, Contents: read and Pull requests: read.
+# Subscribe to push and pull_request. Install the App only on repositories
+# Circus should access.
 # Set the App webhook URL to https://circus.example/api/v1/webhooks/github.
 # [notifications.github_app]
 # app_id = 123456

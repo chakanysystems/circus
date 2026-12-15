@@ -38,7 +38,6 @@ struct WebhookResponse {
 
 pub fn router() -> Router<AppState> {
   Router::new()
-    .route("/api/v1/webhooks/github", post(github::handle_app_webhook))
     .route(
       "/api/v1/webhooks/{project_id}/github",
       post(github::handle_webhook),
@@ -60,6 +59,8 @@ pub fn router() -> Router<AppState> {
       post(brewery::handle_webhook),
     )
     .route_layer(middleware::from_fn(rate_limit::middleware))
+    // The App resolves its project from the signed body, not the path.
+    .route("/api/v1/webhooks/github", post(github::handle_app_webhook))
     .layer(Extension(Arc::new(rate_limit::WebhookRateLimiter::new())))
 }
 

@@ -1,4 +1,7 @@
+use std::{sync::Arc, time::Instant};
+
 use axum::{
+  Extension,
   Json,
   body::Bytes,
   extract::{Path, State},
@@ -19,6 +22,7 @@ use super::{
   invalid_signature_response,
   is_deleted_commit,
   parse_push_ref,
+  rate_limit::{self, WebhookRateLimiter},
   trace_webhook_repo,
   trigger_change_request_evaluations,
   trigger_push_evaluations,
@@ -74,6 +78,7 @@ struct GithubPrRef {
 /// parsing.
 pub(super) async fn handle_app_webhook(
   State(state): State<AppState>,
+  Extension(limiter): Extension<Arc<WebhookRateLimiter>>,
   headers: HeaderMap,
   body: Bytes,
 ) -> Result<(StatusCode, Json<WebhookResponse>), ApiError> {
@@ -103,6 +108,9 @@ pub(super) async fn handle_app_webhook(
     ));
   }
 
+  if !limiter.allow_app_lookup(Instant::now()) {
+    return Ok(rate_limit::exceeded());
+  }
   let payload: Value = serde_json::from_slice(&body).map_err(|error| {
     ApiError(circus_common::CiError::Validation(format!(
       "Invalid GitHub App webhook payload: {error}"
@@ -124,6 +132,9 @@ pub(super) async fn handle_app_webhook(
   else {
     return Ok(ignored_unmatched_repository_response());
   };
+  if !limiter.allow(project_id, Instant::now()) {
+    return Ok(rate_limit::exceeded());
+  }
 
   match event_type {
     "push" => handle_push(state, project_id, &body).await,
@@ -161,9 +172,8 @@ async fn find_project_for_github_repo(
   state: &AppState,
   full_name: &str,
 ) -> Result<Option<Uuid>, ApiError> {
-  let Some(identity) = github_repo_identity(full_name) else {
-    return Ok(None);
-  };
+  // GitHub sends an owner/repo pair, not a clone URL.
+  let identity = full_name.to_ascii_lowercase();
   let count = repo::projects::count(&state.pool).await?;
   let mut matched = None;
   for offset in (0..count).step_by(200) {

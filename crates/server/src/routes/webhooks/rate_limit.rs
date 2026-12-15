@@ -50,6 +50,7 @@ impl WebhookBucket {
 
 pub(super) struct WebhookRateLimiter {
   buckets:      dashmap::DashMap<Uuid, WebhookBucket>,
+  app_lookups:  Mutex<WebhookBucket>,
   rps:          f64,
   burst:        f64,
   last_cleanup: Mutex<Instant>,
@@ -57,6 +58,9 @@ pub(super) struct WebhookRateLimiter {
 
 pub(super) const WEBHOOK_PROJECT_RATE_LIMIT: u32 = 10;
 pub(super) const WEBHOOK_RATE_LIMIT_WINDOW: Duration = Duration::from_mins(1);
+// One App serves all projects. Bound signed repository scans separately.
+const APP_LOOKUPS_PER_SECOND: f64 = 10.0;
+const APP_LOOKUP_BURST: u32 = 100;
 const WEBHOOK_BUCKET_TTL: Duration = Duration::from_mins(5);
 const WEBHOOK_BUCKET_CLEANUP_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -68,11 +72,24 @@ impl WebhookRateLimiter {
   pub(super) fn new_at(now: Instant) -> Self {
     Self {
       buckets:      dashmap::DashMap::new(),
+      app_lookups:  Mutex::new(WebhookBucket::new(
+        f64::from(APP_LOOKUP_BURST),
+        now,
+      )),
       rps:          f64::from(WEBHOOK_PROJECT_RATE_LIMIT)
         / WEBHOOK_RATE_LIMIT_WINDOW.as_secs_f64(),
       burst:        f64::from(WEBHOOK_PROJECT_RATE_LIMIT),
       last_cleanup: Mutex::new(now),
     }
+  }
+
+  pub(super) fn allow_app_lookup(&self, now: Instant) -> bool {
+    let mut bucket = self
+      .app_lookups
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    bucket.refill(APP_LOOKUPS_PER_SECOND, f64::from(APP_LOOKUP_BURST), now);
+    bucket.try_consume()
   }
 
   pub(super) fn allow(&self, project_id: Uuid, now: Instant) -> bool {
@@ -100,6 +117,16 @@ impl WebhookRateLimiter {
   }
 }
 
+pub(super) fn exceeded() -> (StatusCode, Json<WebhookResponse>) {
+  (
+    StatusCode::TOO_MANY_REQUESTS,
+    Json(WebhookResponse {
+      accepted: false,
+      message:  "Webhook rate limit exceeded".to_string(),
+    }),
+  )
+}
+
 pub(super) async fn middleware(
   Path(project_id): Path<Uuid>,
   Extension(limiter): Extension<Arc<WebhookRateLimiter>>,
@@ -107,15 +134,25 @@ pub(super) async fn middleware(
   next: Next,
 ) -> Response {
   if !limiter.allow(project_id, Instant::now()) {
-    return (
-      StatusCode::TOO_MANY_REQUESTS,
-      Json(WebhookResponse {
-        accepted: false,
-        message:  "Webhook rate limit exceeded".to_string(),
-      }),
-    )
-      .into_response();
+    return exceeded().into_response();
   }
 
   next.run(request).await
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn app_lookup_budget_refills_independently_of_project_quotas() {
+    let now = Instant::now();
+    let limiter = WebhookRateLimiter::new_at(now);
+    for _ in 0..APP_LOOKUP_BURST {
+      assert!(limiter.allow_app_lookup(now));
+    }
+    assert!(!limiter.allow_app_lookup(now));
+    assert!(limiter.allow(Uuid::new_v4(), now));
+    assert!(limiter.allow_app_lookup(now + Duration::from_secs(1)));
+  }
 }
