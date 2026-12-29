@@ -537,14 +537,14 @@ impl Default for AlertConfig {
   }
 }
 
-/// Slack incoming webhook notification configuration.
+/// Slack incoming webhook for one job summary per evaluation.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SlackNotificationConfig {
   #[serde(default)]
   pub webhook_url:      String,
   /// Path to a file containing the Slack webhook URL.
   pub webhook_url_file: Option<PathBuf>,
-  /// Only send notifications for failed builds (default false).
+  /// Only send summaries for unsuccessful evaluations or jobs.
   #[serde(default)]
   pub on_failure_only:  bool,
 }

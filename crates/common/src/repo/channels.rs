@@ -245,6 +245,19 @@ pub async fn auto_promote_if_complete(
   };
 
   for channel in channels {
+    // A runner or a later settlement may already have advanced the channel.
+    if let Some(current_id) = channel.current_evaluation_id {
+      if current_id == evaluation_id {
+        continue;
+      }
+      let current = super::evaluations::get(pool, current_id).await?;
+      if current.jobset_id == jobset_id {
+        let candidate = super::evaluations::get(pool, evaluation_id).await?;
+        if current.evaluation_time > candidate.evaluation_time {
+          continue;
+        }
+      }
+    }
     match promote(pool, channel.id, evaluation_id).await {
       Ok(_) => {
         tracing::info!(

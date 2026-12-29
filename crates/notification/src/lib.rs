@@ -1,4 +1,4 @@
-//! Notification dispatch for build events.
+//! Notification dispatch for build events and Slack evaluation summaries.
 //!
 //! Delivery is driven by per-project [`notification_configs`] rows, merged with
 //! the global `[notifications]` config as a fallback for any channel a project
@@ -8,9 +8,9 @@
 
 mod channel;
 mod event;
+mod slack;
 
 use std::{
-  borrow::Cow,
   sync::LazyLock,
   time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -24,6 +24,7 @@ use circus_common::{
 use circus_config::NotificationsConfig;
 pub use event::BuildEvent;
 use serde::{Deserialize, Serialize};
+pub use slack::dispatch_slack_summary;
 use tracing::{error, info, warn};
 use url::Url;
 
@@ -147,6 +148,10 @@ async fn resolve_channels(
     match repo::notification_configs::list_for_project(pool, project.id).await {
       Ok(rows) => {
         for row in rows {
+          // Resolve Slack once when the evaluation settles, not per build.
+          if row.notification_type == NotificationType::Slack {
+            continue;
+          }
           match NotificationChannel::from_stored(
             row.notification_type,
             &row.config,
@@ -196,7 +201,6 @@ fn global_fallback_channels(
     GiteaStatusChannel,
     GithubStatusChannel,
     GitlabStatusChannel,
-    SlackChannel,
     WebhookChannel,
   };
 
@@ -230,13 +234,6 @@ fn global_fallback_channels(
     out.push(NotificationChannel::GitlabStatus(GitlabStatusChannel {
       base_url: base_url.clone(),
       token: token.clone(),
-      ..Default::default()
-    }));
-  }
-  if let Some(slack) = &config.slack {
-    out.push(NotificationChannel::Slack(SlackChannel {
-      webhook_url: slack.webhook_url.clone(),
-      on_failure_only: slack.on_failure_only,
       ..Default::default()
     }));
   }
@@ -301,7 +298,7 @@ async fn dispatch(
 
     match (use_queue, pool) {
       (true, Some(pool)) => {
-        enqueue(
+        if let Err(error) = enqueue(
           pool,
           channel,
           *origin,
@@ -309,7 +306,15 @@ async fn dispatch(
           config.max_retry_attempts,
           encryption_key,
         )
-        .await;
+        .await
+        {
+          error!(
+            build_id = %build.id,
+            notification_type = %channel.notification_type(),
+            %error,
+            "Failed to enqueue notification"
+          );
+        }
       },
       (false, Some(pool)) => {
         if channel.is_commit_status() {
@@ -358,12 +363,20 @@ async fn dispatch(
 
 /// A retry-queue task's payload, with the channel's secrets encrypted.
 #[derive(Serialize, Deserialize)]
-struct TaskPayload<'a> {
+struct TaskPayload<T> {
   channel: serde_json::Value,
   // Tasks queued before `origin` existed get the stricter guard.
   #[serde(default)]
   origin:  Origin,
-  event:   Cow<'a, BuildEvent>,
+  event:   T,
+}
+
+// Keep build tasks (including previously queued Slack posts) wire-compatible.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum TaskEvent {
+  Build(BuildEvent),
+  Slack(slack::Summary),
 }
 
 /// Serialize a channel + event into a retry-queue task (secrets re-encrypted).
@@ -371,42 +384,21 @@ async fn enqueue(
   pool: &PgPool,
   channel: &NotificationChannel,
   origin: Origin,
-  event: &BuildEvent,
+  event: &impl Serialize,
   max_attempts: i32,
   encryption_key: Option<&str>,
-) {
-  let (notification_type, stored) = match channel.to_stored(encryption_key) {
-    Ok(parts) => parts,
-    Err(e) => {
-      error!("Failed to serialize notification for queue: {e}");
-      return;
-    },
-  };
-  let payload = TaskPayload {
-    channel: stored,
+) -> circus_common::error::Result<()> {
+  let (kind, channel) = channel.to_stored(encryption_key)?;
+  let payload = serde_json::to_value(TaskPayload {
+    channel,
     origin,
-    event: Cow::Borrowed(event),
-  };
-  let payload = match serde_json::to_value(payload) {
-    Ok(payload) => payload,
-    Err(e) => {
-      error!("Failed to serialize notification for queue: {e}");
-      return;
-    },
-  };
-  if let Err(e) = repo::notification_tasks::create(
-    pool,
-    notification_type,
-    payload,
-    max_attempts,
-  )
-  .await
-  {
-    error!(build_id = %event.build_id, "Failed to enqueue {notification_type} notification: {e}");
-  }
+    event,
+  })?;
+  repo::notification_tasks::create(pool, kind, payload, max_attempts).await?;
+  Ok(())
 }
 
-/// Dispatch all configured notifications for a completed build.
+/// Dispatch the per-build channels for a completed build.
 pub async fn dispatch_build_finished(
   pool: Option<&PgPool>,
   build: &Build,
@@ -498,7 +490,7 @@ pub async fn process_notification_task(
   task: &circus_common::models::NotificationTask,
   encryption_key: Option<&str>,
 ) -> Result<(), String> {
-  let payload = TaskPayload::deserialize(&task.payload)
+  let payload = TaskPayload::<TaskEvent>::deserialize(&task.payload)
     .map_err(|e| format!("Invalid notification task payload: {e}"))?;
   let channel = NotificationChannel::from_stored(
     task.notification_type,
@@ -507,7 +499,15 @@ pub async fn process_notification_task(
     payload.origin,
   )
   .map_err(|e| format!("Invalid stored notification channel: {e}"))?;
-  let event = payload.event;
+  let event = match payload.event {
+    TaskEvent::Build(event) => event,
+    TaskEvent::Slack(summary) => {
+      let NotificationChannel::Slack(slack) = channel else {
+        return Err("Slack summary requires a Slack channel".into());
+      };
+      return summary.deliver(&slack, payload.origin).await;
+    },
+  };
 
   if event.is_dependency() {
     return Ok(());

@@ -349,7 +349,7 @@ impl Notifier for SlackChannel {
     event: &BuildEvent,
     origin: Origin,
   ) -> Result<(), String> {
-    let http = crate::http_client(origin);
+    // Legacy retry tasks contain a single build rather than a summary.
     let status = event.generic_status();
     let body = serde_json::json!({
       "text": format!("CI: {} - {status}", event.job_name),
@@ -364,10 +364,19 @@ impl Notifier for SlackChannel {
         },
       }],
     });
+    self.post(&body, origin).await
+  }
+}
 
-    let resp = http
+impl SlackChannel {
+  pub(crate) async fn post(
+    &self,
+    body: &serde_json::Value,
+    origin: Origin,
+  ) -> Result<(), String> {
+    let resp = crate::http_client(origin)
       .post(&self.webhook_url)
-      .json(&body)
+      .json(body)
       .send_redacted()
       .await
       .map_err(slack_failed)?;
@@ -382,7 +391,6 @@ impl Notifier for SlackChannel {
     }
 
     resp.checked().await.map_err(slack_failed)?;
-    info!(build_id = %event.build_id, "Slack notification sent");
     Ok(())
   }
 }

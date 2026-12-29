@@ -270,14 +270,26 @@ Circus sends notifications through six channels on build events:
 - **GitHub commit status** - update the commit status via the GitHub API
 - **Gitea/Forgejo commit status** - update via the Gitea or Forgejo API
 - **GitLab commit status** - update via the GitLab API with a private token
-- **Slack** - post a formatted message via a Slack incoming webhook
+- **Slack** - post one summary per evaluation via an incoming webhook
 - **Email** - send an email via SMTP with optional TLS (using lettre)
 
 Forge commit-status channels receive updates when Circus creates a build
-(pending) _or_ starts it (running). On completion, Circus notifies all
-applicable channels. Project channels take precedence over global defaults of
-the same type. Channels support a retry queue with exponential backoff,
-configurable max attempts, and retention period for completed tasks.
+(pending) _or_ starts it (running). On build completion, Circus notifies the
+applicable per-build channels.
+
+The evaluator checks for completion after job discovery and when PostgreSQL
+signals a build change. An evaluation settles once discovery has ended and
+no builds are pending or running. Channel promotion requires success. Slack
+receives one summary of the top-level jobs, including failures, with an
+evaluation link when `public_url` is set. Evaluations without top-level jobs
+produce no summary. With `slack.on_failure_only`, successful runs are skipped.
+
+The evaluator tracks pending evaluations in memory. Restarting it discards
+pending summaries. Once a summary enters the retry queue, delivery is persistent.
+
+Project channels take precedence over global defaults of the same type.
+Channels support a retry queue with exponential backoff, configurable max
+attempts, and retention period for completed tasks.
 
 Webhook ingestion handles _inbound_ push events. Namely, from GitHub, Gitea,
 Forgejo and GitLab. These events trigger evaluations on the matching jobset when

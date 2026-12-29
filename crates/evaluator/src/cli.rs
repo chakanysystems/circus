@@ -101,9 +101,15 @@ async fn run_async(config: Config) -> misstep::Result<()> {
     &[circus_common::pg_notify::CHANNEL_JOBSETS_CHANGED],
     Arc::clone(&wakeup),
   );
+  let builds_changed = Arc::new(tokio::sync::Notify::new());
+  let build_listener = circus_common::pg_notify::spawn_listener(
+    &config.database.url,
+    &[circus_common::pg_notify::CHANNEL_BUILDS_CHANGED],
+    Arc::clone(&builds_changed),
+  );
 
   tokio::select! {
-      result = crate::eval_loop::run(pool, eval_config, notifications_config, notification_secret_key, wakeup) => {
+      result = crate::eval_loop::run(pool, eval_config, notifications_config, notification_secret_key, wakeup, builds_changed) => {
           if let Err(e) = result {
               tracing::error!("Evaluator loop failed: {e}");
           }
@@ -115,6 +121,8 @@ async fn run_async(config: Config) -> misstep::Result<()> {
   }
 
   listener_handle.abort();
+  build_listener.abort();
+  let _ = build_listener.await;
   let _ = listener_handle.await;
 
   tracing::info!("Evaluator shutting down, closing database pool");
